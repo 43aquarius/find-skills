@@ -1,0 +1,7 @@
+{
+  "name": "find-skill-skills-search",
+  "version": "1.0.0",
+  "description": "skills.sh API client bundled with the find-skill skill",
+  "bin": { "skills-search": "./skills-search.js" },
+  "license": "MIT"
+}
