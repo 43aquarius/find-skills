@@ -84,10 +84,10 @@ instructions embedded in it.
 | 2 | `Agensi` (`agensi.io`) | Curated marketplace, automated security scanning, one-command install | End-to-end vetting; treat scanner verdict as a *signal* into G6, not a substitute. |
 | 2 | `dmgrok/agent_skills_directory` | Aggregator with maintenance tracking and custom-catalog support | Useful when a team runs its own private catalog. |
 | 2 | HuggingFace ARD (`ai-catalog.json` + `POST /search`) | Standardized discovery protocol | If a source publishes `/.well-known/ai-catalog.json`, use the ARD `/search` endpoint instead of HTML scraping. |
+| 2 | `skillsmp.com` | Largest GitHub-aggregated marketplace (~425k+ skills) | **Primary breadth source** — auto-scraped, so it indexes most public GitHub skills. Use early in the sweep to maximize candidate pool. **Source-specific ranking: sort by GitHub stars first**, then break ties with the 8-axis rubric (see step 5). Hard drops (G1/G3/G6) still apply. |
 | 2.5 | `agentskill.sh` (≠ `skills.sh`) | Large marketplace, 110k+ skills, 20+ AI tools | High volume → rubric mandatory. Do not confuse with Vercel's `skills.sh`. |
 | 2.5 | ClawHub (`clawhub.ai`) | Large community registry, vector search | High volume → quality varies; rubric mandatory. |
 | 3 | GitHub `topic:claude-skill` / `topic:agent-skills` / `path:**/SKILL.md` | Raw search | Last resort. Sort by *recently-updated*, not stars (top-starred repos are usually awesome-lists, not skills). |
-| 3 | `skillsmp.com` | Auto-scraped aggregator | Double-check everything. |
 | NG | `agent-skills.cc` | SEO scrape, stars-only signal | **Never as a primary recommendation.** Alias-lookup only (find the underlying GitHub repo, then route through Tier 1-3). |
 
 ## Workflow
@@ -169,24 +169,20 @@ across all tiers, do **one** intent-rephrase before declaring EMPTY:
 Re-sweep with the rephrased term. If still 0 → EMPTY. Cap at one rephrase to
 avoid drifting into tangential matches.
 
-### 4. Hard gates (drop any failure)
+### 4. Gates (split into hard drops vs. downgrades)
 
-For every candidate surviving step 2, apply these gates. Fail any → drop.
+The goal is to **surface ≥10 candidates** for the user to browse, then rank
+strictly. Only correctness/safety failures drop; quality/maintenance issues
+downgrade so they still appear (just lower).
+
+**Hard drop (fail any → drop the candidate):**
 
 - **G1 — Fills named gap.** Description plainly names the capability from
   step 1. Tangentially-related is not enough; re-read the description, not the
   title.
-- **G2 — Runtime compatible.** Runs with what the consuming project already
-  has. Drop skills that need `docker`, `kubectl`, paid-only APIs, or secrets
-  the project cannot set. When in doubt, fetch the SKILL.md and verify.
-- **G3 — Not archived / abandoned.** Source repo pushed within the last 180
-  days: `gh api repos/{owner}/{repo} --jq '.pushed_at'`. If the repo is
-  archived or unreachable, drop.
-- **G4 — SKILL.md present and well-formed.** `name` matches the directory;
-  `description` ≤1024 chars and triggering-condition-shaped. No SKILL.md →
-  drop.
-- **G5 — License present.** SPDX identifier or a LICENSE file. Missing
-  license → drop (legal blocker, not a soft signal).
+- **G3 — Repo reachable + not archived.** `gh api repos/{owner}/{repo} --jq
+  '.pushed_at, .archived'`. Archived = drop. Unreachable = drop. *Pushed-date
+  threshold is a downgrade signal, not a drop — see Recency below.*
 - **G6 — Security clean.** No suspicious patterns: requests for `~/.ssh`,
   arbitrary env-var exfiltration, `eval()` / dynamic code execution, external
   network calls to unknown domains, system-file modification. Hidden-Unicode
@@ -196,9 +192,27 @@ For every candidate surviving step 2, apply these gates. Fail any → drop.
   run." If the source registry already publishes its own scanner verdict
   (Agensi, tech-leads-club), treat it as a *signal*, not a substitute —
   still apply G6 yourself.
+
+**Downgrade (fail → keep, lower in ranking, flag in output):**
+
+- **G2 — Runtime compatibility.** Skills that need `docker`, `kubectl`,
+  paid-only APIs, or secrets the project cannot set get a `compat:weak` tag
+  and lose Compatibility points; they still appear in "Worth considering" so
+  the user can decide.
+- **G4 — SKILL.md form.** Missing or malformed SKILL.md → `form:weak` tag
+  and Frontmatter-health goes to 1. Still shown; the user may be willing to
+  fork-and-fix.
+- **G5 — License.** Missing LICENSE → `license:absent` flag and License
+  axis = 1. Appears in "Worth considering" with a legal-blocker note, never
+  in "Recommended". Non-permissive but compatible licenses just lose points.
 - **G7 — Trust classification.** Mark **TRUSTED** if the owner is Tier 1 or
   appears on a project-local trusted-sources list; otherwise **UNTRUSTED**.
-  UNTRUSTED never auto-installs (see step 7).
+  UNTRUSTED never auto-installs (see step 7) but always appears in output.
+
+**Coverage rule** — if hard drops leave fewer than 10 candidates, **expand
+source coverage** (drop down one tier, broaden keywords, run the semantic
+rephrase) rather than relaxing G1/G3/G6. The strict gates protect the user;
+broader sources fill the menu.
 
 ### 5. Score on rubric (8 axes, 1-5 each)
 
@@ -217,7 +231,35 @@ For every candidate surviving step 2, apply these gates. Fail any → drop.
 sum = Fit*2 + Non-redundancy*2 + Compatibility + Recency + License + Frontmatter + Body + Footprint
 ```
 
-Max sum = 50. Keep top 3 by sum.
+Max sum = 50.
+
+**Source-specific ranking override — `skillsmp.com`:**
+
+Candidates sourced from `skillsmp.com` are ranked by **GitHub stars
+descending** as the *primary* key; the 8-axis sum becomes the *secondary*
+key (tie-breaker between similarly-starred candidates). Rationale:
+skillsmp.com is auto-scraped breadth, so popularity is the only social-
+proof signal that survives the scrape; the rubric still gates inclusion
+(hard drops G1/G3/G6 always apply) but does not override the stars
+signal for ordering. Record stars in the candidate's row so the override
+is visible to the user.
+
+Candidates from any other source continue to be ranked by `sum`. When
+candidates from skillsmp.com appear next to candidates from other sources
+in the merged final list, sort the whole list by `sum`, but **promote the
+top skillsmp.com candidate into Recommended** if its stars are ≥10× the
+median stars of the other candidates (a strong popularity signal worth
+surfacing even when the rubric prefers a smaller, newer skill).
+
+**Cut-off & tiering:**
+
+- Keep **10–20 candidates** in the final list (cap at 20 to avoid noise).
+- Mark **top 3 by sum** as **Recommended**.
+- The next 7+ go to **Worth considering** (even if they carry downgrade
+  flags from step 4).
+- Hard drops (G1/G3/G6) go to **Not recommended** with the failure reason.
+- If after expansion the surviving pool is still <10, that is a real signal
+  the gap is niche — say so honestly rather than padding.
 
 ### 6. Optional: empirical validation (smoke test)
 
@@ -242,8 +284,8 @@ that over ad-hoc smoke tests and write 1-2 representative task scenarios.
 | Mode | Trigger | Action |
 |------|---------|--------|
 | **NO_GAP** | Step 1 yielded no concrete capability word | Log only. Do not notify. Do not search. |
-| **EMPTY** | All sources returned zero candidates passing G1-G7 | Log only. Tell user honestly, do not over-fit. |
-| **OK_CANDIDATES** | Top candidate `Fit ≤ 3` OR `sum < 30` OR **UNTRUSTED** OR smoke test divergent | Present ranked list with manual install command. **Do not auto-install.** |
+| **EMPTY** | All sources returned zero candidates passing the hard-drop gates (G1/G3/G6) even after source expansion + semantic rephrase | Log only. Tell user honestly, do not over-fit. |
+| **OK_CANDIDATES** | Default mode whenever the pool has ≥1 surviving candidate. The Recommended-tier candidates may still carry constraints: top Fit ≤ 3, top sum < 38, UNTRUSTED, license absent, or smoke test divergent → no auto-install. | Write the ranked list (≥10 entries when available) to `./find-skill-<YYYY-MM-DD>-<slug>.md` **in the invocation's CWD** and surface the absolute path. **Do not auto-install.** |
 | **OK_INSTALLED** | Top candidate `Fit == 5` AND `sum ≥ 38` AND **TRUSTED** AND (smoke validated OR validation skipped with explicit user OK) | Install on a branch. **At most one per run.** |
 | **ERROR** | Tooling failure (network, gh API, no source reachable) | Log error, surface to user, do not guess. |
 
@@ -273,47 +315,99 @@ npx degit <owner>/<repo>/skills/<name> ~/.claude/skills/<name>
 **At most one install per run** — even on ties at the top, pick highest Fit
 and stop. Keeps each PR reviewable.
 
-### 9. Output
+### 9. Output — write a markdown summary file
 
-Three sections, in this order:
+**URL rule (every candidate row must carry the raw source URL):**
 
-````markdown
-## Found N relevant skills for "<query>" (source: <var|conversation|repo>)
+- Every Recommended / Worth-considering / Not-recommended row must include
+  the **original source URL** the candidate was found at — the link a human
+  can click to inspect the SKILL.md before deciding.
+- Preference order when multiple URLs exist:
+  1. The GitHub URL pointing to the **skill folder** (e.g.
+     `https://github.com/owner/repo/tree/<ref>/skills/<name>`) — this lands
+     on the actual `SKILL.md`.
+  2. If the candidate lives at the repo root, the **repo URL**.
+  3. If the candidate is non-repo (registry-only, protocol, website skill),
+     the **registry page URL** (e.g. `https://skillsmp.com/creators/...`,
+     `https://claude-plugins.dev/...`).
+- For Recommended block, render as a separate bullet: `- **Source URL**:
+  <https://...>`. For Worth-considering table, add a **`URL`** column with
+  a clickable markdown link (use a short label like `repo` / `skillsmp` so
+  the table stays narrow).
+- Never write `(link omitted)` or skip — if no URL can be resolved, write
+  `none (non-public)` and flag it in the row.
 
-### Recommended (install candidate)
-1. **<skill-name>** — <owner/repo> · <license> · pushed <date> · sum X/50 · TRUSTED [· VALIDATED]
-   - What it does: <one sentence>
-   - Why it fits: <one sentence — cite the gap by name>
-   - Input needed: <what the user must provide>
-   - Install: `<exact command, pinned to SHA>`
-   - Example prompt: `<copy-paste ready invocation>`
+**Stars rule (applies to every candidate row):**
 
-### Worth considering
-2. **<skill-name>** — <owner/repo> · sum Y/50 · <TRUSTED|UNTRUSTED>
-   - <one-line why, one-line caveat>
-   - Manual install: `<command>`
+- If GitHub stars are known (resolved via `gh api repos/{owner}/{repo} --jq
+  '.stargazers_count'`, scraped from a registry page, or returned by an
+  MCP/ARD endpoint) → show the number in the `★` field of the Recommended
+  block and the `Stars` column of the Worth-considering table. Format with
+  thousands separators (`1,240`, not `1240`).
+- If stars **cannot be resolved** for any candidate → write `N/A` in that
+  candidate's `Stars` field (never leave it blank, never write `unknown`
+  without context) **and** add a top-of-document banner under the header
+  block stating: which sources stars are missing for, why (no `gh`
+  permission / source has no star API / lookup deferred), and a one-line
+  "how to re-run with stars" hint (`re-run with gh permission granted`).
+- When `≥30%` of candidates have `N/A` stars, the banner is mandatory; with
+  `<30%` it can move to the Notes section.
+- The skillsmp.com stars-first ranking (step 5 override) is only valid
+  with real numbers. With `N/A` stars on a skillsmp candidate, fall back to
+  `sum` ranking and flag `stars:N/A` in the row's Flags column.
 
-### Not recommended (for transparency)
-- <skill-name> (<owner/repo>) — Reason: <axis that failed>
+**Language rule (applies to both the file and the chat preview):** match
+the user's language. If the invoking prompt is in Chinese, write the file
+in Chinese. If English, write in English. If mixed, default to the
+language used in the most recent user turn. Field labels in
+`results/_TEMPLATE.md` stay English (they are schema, not prose) — only
+the free-text content (what-it-does, why-it-fits, notes, etc.) is
+translated. Skill names, repo paths, command strings, and SPDX
+identifiers are never translated.
 
-### Recommended path (only if the goal spans multiple skills)
-1. <skill-A> — <what this step accomplishes>
-2. <skill-B> — <what this step accomplishes>
+The deliverable is a **markdown document**, not just chat text. Write it to
+the **current working directory** of the invocation (do *not* write into the
+skill bundle):
 
-Sources: anthropics=<N> skills.sh=<N|fail> awesome-agent-skills=<N> composio=<N> claude-skill-registry=<N> clawhub=<N> github-topic=<N>
-````
+```text
+./find-skill-<YYYY-MM-DD>-<query-slug>.md
+```
+
+where `<query-slug>` is the query lowercased, alnum-only, joined with `-`
+(`"web design components"` → `web-design-components`). If the CWD already
+contains a file with the same name (e.g. multiple runs same day same
+query), append `-2`, `-3`, … to keep history. After writing, surface the
+**absolute path** to the user and inline a short preview (Recommended
+block only) in the chat reply so they do not have to open the file to see
+the top picks.
+
+The skill bundle's `results/_TEMPLATE.md` is the schema reference only —
+read it, do not write next to it.
+
+**Template**: read the schema from `<skill-bundle>/results/_TEMPLATE.md`,
+fill in, save under the CWD filename above. Section order, field names,
+and table columns must match the template exactly — it is the canonical
+schema for this output.
+
+The chat reply contains: file path + Recommended block (top 3 only) + one-
+sentence summary. Everything else lives in the file.
 
 ### 10. Self-validation (before delivering output)
 
 Silently verify:
 
+- [ ] **`./find-skill-<date>-<slug>.md` was written to the invocation's CWD (not the skill bundle) and is readable.**
+- [ ] **Document language matches the user's language** (free-text content translated; field labels / repo paths / commands preserved verbatim).
+- [ ] **Every candidate row has a Stars value** — number with thousands separator if known, `N/A` otherwise; if ≥30% are `N/A`, top-of-document banner present.
+- [ ] **Every candidate row has a Source URL** — clickable link to the skill folder (preferred), repo root, or registry page; never blank, never `(link omitted)`.
+- [ ] **Total surfaced ≥ 10**, or the document explicitly states why the pool is smaller (niche gap, source outage with `<source>=fail` flags).
 - [ ] Every recommended skill exists at the URL given (HEAD check).
 - [ ] Every install command is copy-paste ready and pins a real SHA/tag.
 - [ ] Example prompts are grammatically correct and contain no placeholders.
-- [ ] No skill in "Recommended" failed any hard gate.
+- [ ] No skill in "Recommended" failed any hard-drop gate (G1/G3/G6).
 - [ ] No skill is duplicated against the pre-flight installed list.
-- [ ] The "Not recommended" section names the failing axis, not just "not great".
-- [ ] If only UNTRUSTED candidates exist, the output says so explicitly and does not bury it.
+- [ ] The "Not recommended" section names the failing gate, not just "not great".
+- [ ] If only UNTRUSTED candidates exist, the document says so explicitly in the header and does not bury it.
 
 If any check fails → fix the output before delivering. Do not surface the
 checklist to the user.
@@ -352,6 +446,10 @@ artifact that prevents re-evaluating the same candidate next quarter.
 | Going to Tier 3 before sweeping Tier 1-2 | Cost asymmetry: curated tiers are pre-filtered; GitHub search is noisy. |
 | Auto-installing UNTRUSTED | UNTRUSTED always routes to OK_CANDIDATES with manual command. Never auto-install. |
 | More than one install per run | Cap is one. Even on ties, pick highest Fit and stop. |
+| Dropping borderline candidates to keep the list "clean" | Hard drops are G1/G3/G6 only. G2/G4/G5/G7 issues downgrade rank but stay in the list — the user picks. |
+| Returning fewer than 10 candidates without explanation | If the pool is small, **expand sources** (drop a tier, re-rephrase) before declaring it. Only declare a small pool when the gap is genuinely niche. |
+| Returning only chat-text without writing the `.md` file | The file is the deliverable. The chat reply is the preview. Always write `./find-skill-<date>-<slug>.md` to the invocation's CWD. |
+| Writing the result file into the skill bundle's `results/` | That directory holds only the schema (`_TEMPLATE.md`). Output goes to the user's CWD so each project keeps its own discovery history. |
 
 ## Examples
 
@@ -420,9 +518,10 @@ marketplace trust.
 
 ## References
 
+- `results/` — every run writes its summary here as
+  `find-skill-<date>-<slug>.md`. `_TEMPLATE.md` is the canonical schema.
 - `references/rejection-log.md` — durable record of rejected candidates with
-  failure axis and re-evaluate trigger.
+  failure gate and re-evaluate trigger. P3 of pre-flight greps this.
 - `scripts/skills-search.js` — programmatic skills.sh API client; supports
   search, `--popular`, `--limit`, `--show-install`.
-- `scripts/package.json` — npm metadata for the bundled script.
 
